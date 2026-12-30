@@ -19,7 +19,13 @@ import {
   UserPen,
   X,
 } from "lucide-react";
-import type { ChatMessage, ChatStance, InstrumentSpec } from "@/lib/core/types";
+import { createClient, type RealtimeChannel, type SupabaseClient } from "@supabase/supabase-js";
+import type {
+  ChatMessage,
+  ChatStance,
+  InstrumentSpec,
+  PublicRealtimeConfig,
+} from "@/lib/core/types";
 import { formatMoney } from "@/lib/market/instruments";
 import { apiFetch } from "@/lib/platform/api-client";
 import { getApiBaseUrl, platformStorage } from "@/lib/platform/adapter";
@@ -28,9 +34,86 @@ interface GroupChatRailProps {
   spec: InstrumentSpec;
   currentPrice: number;
   initialMessages: ChatMessage[];
+  messagesSyncedAt?: number;
+  realtimeConfig?: PublicRealtimeConfig;
   initialOnlineCount: number;
   initialActorId?: string;
   userHandle?: string;
+}
+
+interface PgMessageRow {
+  id: string;
+  room_symbol: string;
+  author_type: ChatMessage["authorType"];
+  author_id: string;
+  author_name: string;
+  author_badge?: string | null;
+  author_country?: string | null;
+  stance: ChatStance;
+  body: string;
+  reply_to?: ChatMessage["replyTo"] | null;
+  price_snapshot?: number | string | null;
+  pinned?: boolean;
+  edited_at?: string | null;
+  ai_meta?: ChatMessage["aiMeta"] | null;
+  reactions?: Array<{ emoji: string; count?: number; userIds?: string[] }> | null;
+  created_at: string;
+}
+
+let cachedBrowserSb: { key: string; client: SupabaseClient } | null = null;
+function getBrowserSupabase(url: string, anonKey: string): SupabaseClient {
+  const key = `${url}::${anonKey.slice(0, 16)}`;
+  if (cachedBrowserSb && cachedBrowserSb.key === key) {
+    return cachedBrowserSb.client;
+  }
+  const client = createClient(url, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    realtime: { params: { eventsPerSecond: 10 } },
+  });
+  cachedBrowserSb = { key, client };
+  return client;
+}
+
+function mapPgRowToMessage(
+  row: PgMessageRow,
+  prevReactions?: ChatMessage["reactions"]
+): ChatMessage {
+  const prevMine = new Set((prevReactions ?? []).filter((r) => r.reactedByMe).map((r) => r.emoji));
+  const reactions = (row.reactions ?? [])
+    .map((r) => ({
+      emoji: r.emoji,
+      count: Array.isArray(r.userIds) && r.userIds.length > 0 ? r.userIds.length : Number(r.count ?? 0),
+      reactedByMe: prevMine.has(r.emoji),
+    }))
+    .filter((r) => r.count > 0);
+  return {
+    id: row.id,
+    symbol: row.room_symbol,
+    authorType: row.author_type,
+    authorId: row.author_id,
+    authorName: row.author_name,
+    authorBadge: row.author_badge ?? undefined,
+    authorCountry: row.author_country ?? undefined,
+    stance: row.stance,
+    text: row.body,
+    createdAt: Date.parse(row.created_at) || Date.now(),
+    editedAt: row.edited_at ? Date.parse(row.edited_at) : undefined,
+    pinned: Boolean(row.pinned),
+    replyTo: row.reply_to ?? undefined,
+    priceSnapshot:
+      row.price_snapshot !== null && row.price_snapshot !== undefined
+        ? Number(row.price_snapshot)
+        : undefined,
+    aiMeta: row.ai_meta ?? undefined,
+    reactions,
+  };
+}
+
+function createTabClientKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `tab_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 const QUICK_REACTIONS = ["🚀", "🔥", "👍", "👀", "⚠️", "💯"] as const;
@@ -59,6 +142,8 @@ export function GroupChatRail({
   spec,
   currentPrice,
   initialMessages,
+  messagesSyncedAt = 0,
+  realtimeConfig,
   initialOnlineCount,
   initialActorId,
   userHandle,
@@ -98,8 +183,32 @@ export function GroupChatRail({
   const lastTypingSentRef = useRef<number>(0);
   const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const atBottomRef = useRef(true);
+  const clientKeyRef = useRef<string>("");
+  const activeChannelRef = useRef<RealtimeChannel | null>(null);
+  const remoteTypersRef = useRef<Map<string, { handle: string; expiresAt: number }>>(new Map());
+  const sentAtByIdRef = useRef<Map<string, number>>(new Map());
+  const deletedIdsRef = useRef<Set<string>>(new Set());
+  const streamConnectedRef = useRef(false);
+  const effectiveHandleRef = useRef(userHandle ?? guestHandle);
+  const actorIdRef = useRef(initialActorId ?? "");
 
   const effectiveHandle = userHandle ?? guestHandle;
+  const rtProvider = realtimeConfig?.provider ?? "SSE";
+  const rtUrl = realtimeConfig?.provider === "SUPABASE_REALTIME" ? realtimeConfig.supabaseUrl : "";
+  const rtAnon = realtimeConfig?.provider === "SUPABASE_REALTIME" ? realtimeConfig.supabaseAnonKey : "";
+  const useSupabaseRealtime = rtProvider === "SUPABASE_REALTIME" && Boolean(rtUrl && rtAnon);
+
+  useEffect(() => {
+    effectiveHandleRef.current = effectiveHandle;
+  }, [effectiveHandle]);
+
+  useEffect(() => {
+    actorIdRef.current = actorId;
+  }, [actorId]);
+
+  useEffect(() => {
+    streamConnectedRef.current = streamConnected;
+  }, [streamConnected]);
 
   // Load saved guest display handle once
   useEffect(() => {
@@ -108,24 +217,6 @@ export function GroupChatRail({
       setGuestHandle(saved.trim());
     }
   }, []);
-
-  // Reset draft/ui state ONLY when switching stock rooms (never clobber on background polls!)
-  const prevSymRef = useRef(spec.symbol);
-  useEffect(() => {
-    if (prevSymRef.current === spec.symbol) return;
-    prevSymRef.current = spec.symbol;
-    setMessages(initialMessages);
-    setOnlineCount(initialOnlineCount);
-    if (initialActorId) setActorId(initialActorId);
-    setReplyTo(null);
-    setEditingId(null);
-    setChatError(null);
-    setUnreadCount(0);
-    setAtBottom(true);
-    atBottomRef.current = true;
-    setTypers([]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [spec.symbol]);
 
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollRef.current;
@@ -136,10 +227,265 @@ export function GroupChatRail({
     atBottomRef.current = true;
   }, []);
 
-  // Real-time Server-Sent Events subscription (instant sync across all tabs/users!)
+  const reconcileServerMessages = useCallback(
+    (serverMsgs: ChatMessage[], snapshotTs: number) => {
+      let addedCount = 0;
+      setMessages((prev) => {
+        const prevMap = new Map(prev.map((m) => [m.id, m]));
+        const serverIds = new Set<string>();
+        const nextList: ChatMessage[] = [];
+
+        for (const srv of serverMsgs) {
+          if (deletedIdsRef.current.has(srv.id)) continue;
+          serverIds.add(srv.id);
+          const existing = prevMap.get(srv.id);
+          if (!existing) {
+            addedCount++;
+            nextList.push(srv);
+          } else {
+            // Prefer authoritative server snapshot for edits, pins, and per-user reactions
+            nextList.push({
+              ...existing,
+              ...srv,
+              reactions: srv.reactions,
+            });
+          }
+        }
+
+        // Preserve any brand-new local message whose write finished after snapshotTs started
+        for (const local of prev) {
+          if (serverIds.has(local.id) || deletedIdsRef.current.has(local.id)) continue;
+          const sentAt = sentAtByIdRef.current.get(local.id);
+          if (sentAt !== undefined && sentAt >= snapshotTs - 1500) {
+            nextList.push(local);
+          } else if (local.createdAt >= snapshotTs - 4000) {
+            nextList.push(local);
+          }
+        }
+
+        nextList.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+        return nextList;
+      });
+
+      if (addedCount > 0) {
+        if (atBottomRef.current) {
+          requestAnimationFrame(() => scrollToBottom(true));
+        } else {
+          setUnreadCount((c) => c + addedCount);
+        }
+      }
+    },
+    [scrollToBottom]
+  );
+
+  const syncMessagesFromServer = useCallback(async () => {
+    const startedAt = Date.now();
+    const res = await apiFetch<{
+      messages: ChatMessage[];
+      myActorId?: string;
+      syncedAt?: number;
+    }>(`/api/v1/rooms/${encodeURIComponent(spec.symbol)}/messages`);
+    if (!res.ok) return;
+    if (res.data.myActorId) setActorId(res.data.myActorId);
+    reconcileServerMessages(res.data.messages, res.data.syncedAt ?? startedAt);
+  }, [spec.symbol, reconcileServerMessages]);
+
+  // Reconcile incoming background room refreshes (without clobbering draft/reply/edit!)
   useEffect(() => {
+    if (!messagesSyncedAt) return;
+    reconcileServerMessages(initialMessages, messagesSyncedAt);
+  }, [initialMessages, messagesSyncedAt, reconcileServerMessages]);
+
+  // Keep global remote typing list pruned when someone closes their tab mid-typing
+  useEffect(() => {
+    if (typers.length === 0 || !useSupabaseRealtime) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      const active: string[] = [];
+      for (const [k, entry] of remoteTypersRef.current.entries()) {
+        if (entry.expiresAt <= now) remoteTypersRef.current.delete(k);
+        else active.push(entry.handle);
+      }
+      setTypers(Array.from(new Set(active)));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [typers.length, useSupabaseRealtime]);
+
+  // Global cross-isolate real-time transport:
+  // 1) Primary (production on Cloudflare Workers): Supabase Realtime
+  //    - postgres_changes (RLS-verified, unspoofable INSERT/UPDATE/DELETE)
+  //    - Presence (accurate worldwide online count across all isolates)
+  //    - Broadcast (ephemeral typing indicators with zero Worker quota burn)
+  // 2) Fallback (local dev without Supabase): in-process SSE EventSource
+  useEffect(() => {
+    if (!clientKeyRef.current) clientKeyRef.current = createTabClientKey();
+    const clientKey = clientKeyRef.current;
+    const roomSym = spec.symbol.toUpperCase();
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        syncMessagesFromServer();
+      }
+    };
+    const onFocus = () => {
+      syncMessagesFromServer();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    // Safety poll ONLY when live WebSocket/SSE stream is disconnected
+    const fallbackPoll = setInterval(() => {
+      if (!streamConnectedRef.current && document.visibilityState === "visible") {
+        syncMessagesFromServer();
+      }
+    }, 3_000);
+
+    if (rtProvider === "SUPABASE_REALTIME" && rtUrl && rtAnon) {
+      const supabase = getBrowserSupabase(rtUrl, rtAnon);
+      const channel = supabase.channel(`tradchat:${roomSym}`, {
+        config: {
+          presence: { key: clientKey },
+          broadcast: { self: false },
+        },
+      });
+      activeChannelRef.current = channel;
+
+      const syncPresenceState = () => {
+        const state = channel.presenceState<{ handle?: string }>();
+        let count = 0;
+        const handles: string[] = [];
+        for (const metas of Object.values(state)) {
+          count += Math.max(1, metas.length);
+          for (const m of metas) {
+            if (m.handle) handles.push(m.handle);
+          }
+        }
+        setOnlineCount(Math.max(1, count));
+        setOnlineMembers(Array.from(new Set(handles)).slice(0, 12));
+      };
+
+      const syncTypers = () => {
+        const now = Date.now();
+        const active: string[] = [];
+        for (const [k, entry] of remoteTypersRef.current.entries()) {
+          if (entry.expiresAt <= now) remoteTypersRef.current.delete(k);
+          else active.push(entry.handle);
+        }
+        setTypers(Array.from(new Set(active)));
+      };
+
+      channel
+        .on(
+          "postgres_changes",
+          {
+            event: "INSERT",
+            schema: "public",
+            table: "chat_messages",
+            filter: `room_symbol=eq.${roomSym}`,
+          },
+          (payload) => {
+            const row = payload.new as PgMessageRow | undefined;
+            if (!row?.id || deletedIdsRef.current.has(row.id)) return;
+            const incoming = mapPgRowToMessage(row);
+            let isNew = false;
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === incoming.id)) return prev;
+              isNew = true;
+              const next = [...prev, incoming];
+              next.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+              return next;
+            });
+            if (isNew) {
+              if (atBottomRef.current) {
+                requestAnimationFrame(() => scrollToBottom(true));
+              } else {
+                setUnreadCount((c) => c + 1);
+              }
+            }
+          }
+        )
+        .on(
+          "postgres_changes",
+          {
+            event: "UPDATE",
+            schema: "public",
+            table: "chat_messages",
+            filter: `room_symbol=eq.${roomSym}`,
+          },
+          (payload) => {
+            const row = payload.new as PgMessageRow | undefined;
+            if (!row?.id) return;
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.id !== row.id) return m;
+                return mapPgRowToMessage(row, m.reactions);
+              })
+            );
+          }
+        )
+        .on(
+          "postgres_changes",
+          { event: "DELETE", schema: "public", table: "chat_messages" },
+          (payload) => {
+            const deletedId = (payload.old as { id?: string } | undefined)?.id;
+            if (!deletedId) return;
+            deletedIdsRef.current.add(deletedId);
+            setMessages((prev) => {
+              if (!prev.some((m) => m.id === deletedId)) return prev;
+              return prev.filter((m) => m.id !== deletedId);
+            });
+          }
+        )
+        .on("presence", { event: "sync" }, syncPresenceState)
+        .on("broadcast", { event: "typing" }, (evt) => {
+          const data = (evt.payload ?? {}) as {
+            clientKey?: string;
+            handle?: string;
+            isTyping?: boolean;
+          };
+          if (!data.clientKey || data.clientKey === clientKey || !data.handle) return;
+          if (data.isTyping) {
+            remoteTypersRef.current.set(data.clientKey, {
+              handle: data.handle,
+              expiresAt: Date.now() + 4000,
+            });
+          } else {
+            remoteTypersRef.current.delete(data.clientKey);
+          }
+          syncTypers();
+        })
+        .subscribe((status) => {
+          if (status === "SUBSCRIBED") {
+            setStreamConnected(true);
+            channel
+              .track({
+                handle: effectiveHandleRef.current,
+                actorId: actorIdRef.current || undefined,
+                onlineAt: Date.now(),
+              })
+              .catch(() => {});
+            // Reconcile once right after subscribe to close the brief initial WAL attach window
+            syncMessagesFromServer();
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+            setStreamConnected(false);
+          }
+        });
+
+      const remoteTypers = remoteTypersRef.current;
+      return () => {
+        clearInterval(fallbackPoll);
+        window.removeEventListener("focus", onFocus);
+        document.removeEventListener("visibilitychange", onVisibility);
+        activeChannelRef.current = null;
+        remoteTypers.clear();
+        setStreamConnected(false);
+        supabase.removeChannel(channel).catch(() => {});
+      };
+    }
+
+    // Fallback SSE mode (used in local dev without Supabase credentials)
     const base = getApiBaseUrl();
-    const url = `${base}/api/v1/rooms/${encodeURIComponent(spec.symbol)}/stream?handle=${encodeURIComponent(effectiveHandle)}`;
+    const url = `${base}/api/v1/rooms/${encodeURIComponent(roomSym)}/stream?handle=${encodeURIComponent(effectiveHandleRef.current)}`;
     const es = new EventSource(url, { withCredentials: true });
 
     es.onopen = () => setStreamConnected(true);
@@ -160,11 +506,12 @@ export function GroupChatRail({
         if (data.type === "connected" && data.actorId) {
           setActorId(data.actorId);
           setStreamConnected(true);
+          syncMessagesFromServer();
         } else if (data.type === "presence") {
           if (typeof data.onlineCount === "number") setOnlineCount(data.onlineCount);
           if (Array.isArray(data.members)) setOnlineMembers(data.members);
         } else if (data.type === "typing" && Array.isArray(data.typers)) {
-          setTypers(data.typers.filter((h) => h !== effectiveHandle));
+          setTypers(data.typers.filter((h) => h !== effectiveHandleRef.current));
         } else if (data.type === "message_new" && data.message) {
           const incoming = data.message;
           setMessages((prev) => {
@@ -178,19 +525,25 @@ export function GroupChatRail({
           }
         } else if (data.type === "message_edit" && data.message) {
           const updated = data.message;
-          setMessages((prev) => prev.map((m) => (m.id === updated.id ? { ...m, text: updated.text, editedAt: updated.editedAt } : m)));
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === updated.id ? { ...m, text: updated.text, editedAt: updated.editedAt } : m
+            )
+          );
         } else if (data.type === "message_pin" && data.message) {
           const updated = data.message;
-          setMessages((prev) => prev.map((m) => (m.id === updated.id ? { ...m, pinned: updated.pinned } : m)));
+          setMessages((prev) =>
+            prev.map((m) => (m.id === updated.id ? { ...m, pinned: updated.pinned } : m))
+          );
         } else if (data.type === "message_delete" && data.messageId) {
           const deletedId = data.messageId;
+          deletedIdsRef.current.add(deletedId);
           setMessages((prev) => prev.filter((m) => m.id !== deletedId));
         } else if (data.type === "message_react" && data.message) {
           const updated = data.message;
           setMessages((prev) =>
             prev.map((m) => {
               if (m.id !== updated.id) return m;
-              // Preserve local user's own reactedByMe highlight across SSE broadcasts
               const prevMine = new Set(m.reactions.filter((r) => r.reactedByMe).map((r) => r.emoji));
               return {
                 ...m,
@@ -208,10 +561,24 @@ export function GroupChatRail({
     };
 
     return () => {
+      clearInterval(fallbackPoll);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
       es.close();
       setStreamConnected(false);
     };
-  }, [spec.symbol, effectiveHandle, scrollToBottom]);
+  }, [spec.symbol, rtProvider, rtUrl, rtAnon, scrollToBottom, syncMessagesFromServer]);
+
+  // Update tracked Presence display name without tearing down the WebSocket
+  useEffect(() => {
+    const ch = activeChannelRef.current;
+    if (!ch || !streamConnected || !useSupabaseRealtime) return;
+    ch.track({
+      handle: effectiveHandle,
+      actorId: actorId || undefined,
+      onlineAt: Date.now(),
+    }).catch(() => {});
+  }, [effectiveHandle, actorId, streamConnected, useSupabaseRealtime]);
 
   // Initial scroll to latest message on room open
   useEffect(() => {
@@ -229,12 +596,27 @@ export function GroupChatRail({
 
   const emitTyping = useCallback(
     (isTyping: boolean) => {
+      if (useSupabaseRealtime) {
+        const ch = activeChannelRef.current;
+        if (ch && streamConnectedRef.current) {
+          ch.send({
+            type: "broadcast",
+            event: "typing",
+            payload: {
+              clientKey: clientKeyRef.current,
+              handle: effectiveHandle,
+              isTyping,
+            },
+          }).catch(() => {});
+        }
+        return;
+      }
       apiFetch(`/api/v1/rooms/${encodeURIComponent(spec.symbol)}/typing`, {
         method: "POST",
         body: JSON.stringify({ isTyping, handle: effectiveHandle }),
       }).catch(() => {});
     },
-    [spec.symbol, effectiveHandle]
+    [spec.symbol, effectiveHandle, useSupabaseRealtime]
   );
 
   const handleDraftChange = (val: string) => {
@@ -279,6 +661,9 @@ export function GroupChatRail({
     }
 
     if (res.data.myActorId) setActorId(res.data.myActorId);
+    const confirmedAt = Date.now();
+    sentAtByIdRef.current.set(res.data.message.id, confirmedAt);
+    if (res.data.aiMessage) sentAtByIdRef.current.set(res.data.aiMessage.id, confirmedAt);
     setDraft("");
     setReplyTo(null);
     setMessages((prev) => {
@@ -327,6 +712,11 @@ export function GroupChatRail({
     if (!res.ok) {
       setChatError(res.error.message);
       return;
+    }
+    deletedIdsRef.current.add(messageId);
+    if (deletedIdsRef.current.size > 120) {
+      const first = deletedIdsRef.current.values().next().value;
+      if (first) deletedIdsRef.current.delete(first);
     }
     setMessages((prev) => prev.filter((m) => m.id !== messageId));
   };
@@ -412,7 +802,7 @@ export function GroupChatRail({
                 <span>
                   {streamConnected
                     ? `${Math.max(1, onlineCount)} online live`
-                    : "Connecting live…"}
+                    : "Syncing live…"}
                 </span>
               </div>
             </div>

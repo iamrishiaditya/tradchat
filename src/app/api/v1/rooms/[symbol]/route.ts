@@ -6,7 +6,7 @@ import { runDeepResearch } from "@/lib/research/deep-signals";
 import { attachGuestCookieIfNeeded, getActorKey } from "@/lib/server/auth";
 import { errJson, okJson } from "@/lib/server/http";
 import { checkRateLimit, getClientIp } from "@/lib/server/rate-limit";
-import { realtimeBus } from "@/lib/server/realtime";
+import { getPublicRealtimeConfig, realtimeBus } from "@/lib/server/realtime";
 import { dbRepo } from "@/lib/server/repository";
 import { symbolSchema } from "@/lib/server/validation";
 
@@ -64,6 +64,7 @@ export async function GET(
     dailyAnnualVolPct,
     deepResearch
   );
+  const messagesSyncedAt = Date.now();
   const actor = await getActorKey(req);
   const [messages, sentiment] = await Promise.all([
     dbRepo.getMessages(payload.spec.symbol, 120, actor.key),
@@ -79,6 +80,8 @@ export async function GET(
       aiSummary,
       deepResearch,
       messages,
+      messagesSyncedAt,
+      realtime: getPublicRealtimeConfig(),
       sentiment,
       onlineTraders: presence.onlineCount,
       onlineMembers: presence.members,

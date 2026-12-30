@@ -289,6 +289,16 @@ export interface ChatMessage {
   };
 }
 
+export type PublicRealtimeConfig =
+  | {
+      provider: "SUPABASE_REALTIME";
+      supabaseUrl: string;
+      supabaseAnonKey: string;
+    }
+  | {
+      provider: "SSE";
+    };
+
 export interface SentimentVoteSummary {
   symbol: string;
   bullCount: number;

@@ -9,6 +9,39 @@ import { dbRepo } from "@/lib/server/repository";
 import { formatZodError, postMessageSchema, symbolSchema } from "@/lib/server/validation";
 import type { ChatMessage, ChatReplyPreview } from "@/lib/core/types";
 
+/**
+ * Lightweight room message sync endpoint used on initial Realtime subscribe,
+ * tab focus/reconnect reconciliation, and as automatic fallback if WebSockets
+ * are blocked by a corporate firewall or proxy.
+ */
+export async function GET(
+  req: Request,
+  context: { params: Promise<{ symbol: string }> }
+) {
+  const ip = getClientIp(req);
+  const rl = await checkRateLimit({ key: `room_msgs:${ip}`, limit: 120, windowSec: 60 });
+  if (!rl.allowed) {
+    return errJson("RATE_LIMITED", "Too many message sync requests.", 429, rl);
+  }
+
+  const { symbol: rawSymbol } = await context.params;
+  const symParsed = symbolSchema.safeParse(decodeURIComponent(rawSymbol));
+  if (!symParsed.success) {
+    return errJson("INVALID_SYMBOL", "Invalid ticker symbol.", 400, rl);
+  }
+
+  const syncedAt = Date.now();
+  const actor = await getActorKey(req);
+  const messages = await dbRepo.getMessages(symParsed.data, 120, actor.key);
+
+  const res = okJson(
+    { messages, myActorId: actor.key, syncedAt },
+    { rateLimit: rl }
+  );
+  attachGuestCookieIfNeeded(res, actor);
+  return res;
+}
+
 export async function POST(
   req: Request,
   context: { params: Promise<{ symbol: string }> }

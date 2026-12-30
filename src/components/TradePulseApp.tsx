@@ -16,6 +16,7 @@ import {
 import type {
   ChatMessage,
   InstrumentSpec,
+  PublicRealtimeConfig,
   QuantSnapshot,
   RoomSummary,
   SentimentVoteSummary,
@@ -49,6 +50,8 @@ export function TradePulseApp() {
   const [aiSummary, setAiSummary] = useState<ClearAiSummary | null>(null);
   const [deepResearch, setDeepResearch] = useState<DeepResearchBundle | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messagesSyncedAt, setMessagesSyncedAt] = useState<number>(0);
+  const [realtimeConfig, setRealtimeConfig] = useState<PublicRealtimeConfig | undefined>(undefined);
   const [myActorId, setMyActorId] = useState<string>("");
   const [sentiment, setSentiment] = useState<SentimentVoteSummary | null>(null);
   const [onlineTraders, setOnlineTraders] = useState(0);
@@ -92,6 +95,7 @@ export function TradePulseApp() {
       setLoadingRoom(true);
       setRoomError(null);
     }
+    const requestStartedAt = Date.now();
     const res = await apiFetch<{
       spec: InstrumentSpec;
       snapshot: QuantSnapshot;
@@ -99,6 +103,8 @@ export function TradePulseApp() {
       aiSummary: ClearAiSummary;
       deepResearch: DeepResearchBundle;
       messages: ChatMessage[];
+      messagesSyncedAt?: number;
+      realtime?: PublicRealtimeConfig;
       sentiment: SentimentVoteSummary;
       onlineTraders: number;
       myActorId?: string;
@@ -121,6 +127,8 @@ export function TradePulseApp() {
     setAiSummary(res.data.aiSummary);
     setDeepResearch(res.data.deepResearch);
     setMessages(res.data.messages);
+    setMessagesSyncedAt(res.data.messagesSyncedAt ?? requestStartedAt);
+    if (res.data.realtime) setRealtimeConfig(res.data.realtime);
     if (res.data.myActorId) setMyActorId(res.data.myActorId);
     setSentiment(res.data.sentiment);
     setOnlineTraders(res.data.onlineTraders);
@@ -639,6 +647,8 @@ export function TradePulseApp() {
               spec={activeSpec}
               currentPrice={chart.price}
               initialMessages={messages}
+              messagesSyncedAt={messagesSyncedAt}
+              realtimeConfig={realtimeConfig}
               initialOnlineCount={onlineTraders}
               initialActorId={myActorId}
               userHandle={user?.handle}

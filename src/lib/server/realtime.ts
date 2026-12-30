@@ -1,4 +1,42 @@
-import type { ChatMessage } from "../core/types";
+import type { ChatMessage, PublicRealtimeConfig } from "../core/types";
+
+/**
+ * Checks whether a Supabase anon key is safe to hand to browsers.
+ * Refuses `service_role` JWTs or `sb_secret_*` keys as defense-in-depth.
+ */
+function isSafePublicAnonKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.startsWith("sb_secret_")) return false;
+  const parts = trimmed.split(".");
+  if (parts.length === 3) {
+    try {
+      const payloadJson = Buffer.from(parts[1] ?? "", "base64url").toString("utf8");
+      const payload = JSON.parse(payloadJson) as { role?: string };
+      if (payload.role && payload.role !== "anon") return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isSupabaseRealtimeConfigured(): boolean {
+  const url = process.env.SUPABASE_URL?.trim() ?? "";
+  const anon = process.env.SUPABASE_ANON_KEY?.trim() ?? "";
+  const service = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? "";
+  return Boolean(url && service && isSafePublicAnonKey(anon));
+}
+
+export function getPublicRealtimeConfig(): PublicRealtimeConfig {
+  if (!isSupabaseRealtimeConfigured()) {
+    return { provider: "SSE" };
+  }
+  return {
+    provider: "SUPABASE_REALTIME",
+    supabaseUrl: (process.env.SUPABASE_URL?.trim() ?? "").replace(/\/$/, ""),
+    supabaseAnonKey: process.env.SUPABASE_ANON_KEY?.trim() ?? "",
+  };
+}
 
 export type RoomRealtimeEvent =
   | { type: "message_new"; message: ChatMessage }

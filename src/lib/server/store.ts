@@ -9,6 +9,7 @@ import type {
   UserProfile,
 } from "../core/types";
 import { decryptSecret, encryptSecret, generateId } from "./crypto";
+import { isSupabaseRealtimeConfigured } from "./realtime";
 
 interface StoredUser extends UserProfile {
   passwordHash: string;
@@ -419,7 +420,7 @@ class LocalDataStore {
 export function getBackendIntegrationStatus() {
   return {
     database: process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ? "SUPABASE_POSTGRES" : "LOCAL_ATOMIC_JSON",
-    realtime: "SSE_STREAM",
+    realtime: isSupabaseRealtimeConfigured() ? "SUPABASE_REALTIME" : "SSE_STREAM",
     auth: process.env.SUPABASE_URL?.trim() ? "SUPABASE_AUTH_READY" : "LOCAL_SCRYPT_COOKIE",
     rateLimiter: process.env.UPSTASH_REDIS_REST_URL?.trim() ? "UPSTASH_REDIS" : "MEMORY_SLIDING_WINDOW",
     storage: process.env.R2_BUCKET_NAME?.trim() ? "CLOUDFLARE_R2" : "LOCAL_FALLBACK",
