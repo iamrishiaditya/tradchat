@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js & static exports
+.next/
+out/
+build/
+next-env.d.ts
+.open-next/
+.wrangler/
+
+# Local dev database & runtime state
+.local-data/
+
+# Environment variables & secrets
+.env
+.env.local
+.env.*.local
+
+# Rust / Tauri build outputs
+src-tauri/target/
+services/*/target/
+
+# Misc
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
